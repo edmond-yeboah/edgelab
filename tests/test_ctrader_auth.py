@@ -6,11 +6,12 @@ from edgelab.brokers.ctrader import CTraderClient, CTraderConfig, CTraderError
 
 
 class _Client(CTraderClient):
-    def __init__(self, tmp_path, read_only=False, app_error=None, stale_token=False):
+    def __init__(self, tmp_path, read_only=False, app_error=None, stale_token=False, expired=False):
         store = str(tmp_path / "rt")
         super().__init__(CTraderConfig("c", "s", "env-token", 1, host_type="demo",
                                        refresh_token="rt0", token_store=store, read_only=read_only))
         self.sent, self.app_error, self.stale_token, self._refreshed = [], app_error, stale_token, False
+        self.expired = expired
 
     def _req(self, name, **kw):
         return (name, kw)
@@ -24,6 +25,8 @@ class _Client(CTraderClient):
             self._refreshed = True
             class R: accessToken, refreshToken, expiresIn = "new-access", "rt1", 1
             return R()
+        if name == "ProtoOAAccountAuthReq" and self.expired and not self._refreshed:
+            raise CTraderError("CH_ACCESS_TOKEN_INVALID", "Access token expired")
         if name == "ProtoOAAccountAuthReq" and self.stale_token and not self._refreshed:
             raise CTraderError("INVALID_REQUEST", "Trading account is not authorized")
         return object()
@@ -67,3 +70,44 @@ def test_read_only_session_never_refreshes_and_uses_the_bots_persisted_token(tmp
     c._authenticate()
     assert "ProtoOARefreshTokenReq" not in c.sent        # would revoke the running bot's token
     assert c.cfg.access_token == "bots-access"
+
+
+def test_expired_token_is_refreshed(tmp_path):
+    # 2026-12-25: an expired token says CH_ACCESS_TOKEN_INVALID, not "not authorized"; it must refresh too.
+    c = _Client(tmp_path, expired=True)
+    c._authenticate()
+    assert "ProtoOARefreshTokenReq" in c.sent
+    assert (tmp_path / "rt.access").read_text() == "new-access"
+
+
+def test_old_token_file_is_refreshed_at_startup_and_fresh_one_is_not(tmp_path):
+    import os, time
+    (tmp_path / "rt.access").write_text("old")
+    os.utime(tmp_path / "rt.access", (time.time() - 5 * 86400,) * 2)
+    c = _Client(tmp_path)
+    c._authenticate()
+    assert c.sent.count("ProtoOARefreshTokenReq") == 1      # refreshed because the file was 5 days old
+    c2 = _Client(tmp_path)                                    # file was just rewritten: fresh now
+    c2._authenticate()
+    assert "ProtoOARefreshTokenReq" not in c2.sent
+
+
+def test_hourly_check_refreshes_only_old_tokens(tmp_path):
+    import os, time
+    (tmp_path / "rt").write_text("rt0")
+    (tmp_path / "rt.access").write_text("a")
+    c = _Client(tmp_path)
+    c._refresh_if_old()
+    assert "ProtoOARefreshTokenReq" not in c.sent
+    os.utime(tmp_path / "rt.access", (time.time() - 4 * 86400,) * 2)
+    c._refresh_if_old()
+    assert "ProtoOARefreshTokenReq" in c.sent
+
+
+def test_read_only_session_never_refreshes_even_when_expired(tmp_path):
+    import os, time
+    (tmp_path / "rt.access").write_text("bots-access")
+    os.utime(tmp_path / "rt.access", (time.time() - 40 * 86400,) * 2)
+    c = _Client(tmp_path, read_only=True)
+    c._authenticate()
+    assert "ProtoOARefreshTokenReq" not in c.sent

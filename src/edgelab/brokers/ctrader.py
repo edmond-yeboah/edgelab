@@ -160,11 +160,13 @@ class CTraderClient:
         hb = task.LoopingCall(_heartbeat)
         reactor.callFromThread(lambda: hb.start(10.0, now=False))
 
-        # refresh the access token daily (it expires in ~30 days) so a long run never dies on expiry.
-        if self.cfg.refresh_token and not self.cfg.read_only:
+        # Keep the access token (it expires in ~30 days) well clear of expiry. Checked hourly against the
+        # token FILE's age, not a 24 h timer: a timer restarts with the process, so a bot that restarts more
+        # often than daily never refreshed at all (that is how the 2026-12-25 expiry happened).
+        if not self.cfg.read_only:
             from twisted.internet import threads
-            rl = task.LoopingCall(lambda: threads.deferToThread(self._refresh_and_reauth))
-            reactor.callFromThread(lambda: rl.start(24 * 3600, now=False))
+            rl = task.LoopingCall(lambda: threads.deferToThread(self._refresh_if_old))
+            reactor.callFromThread(lambda: rl.start(3600, now=False))
 
         self._load_symbols()
         self._refresh_balance()
@@ -241,11 +243,14 @@ class CTraderClient:
                 self._retry_call(self._account_auth_msg, "account auth")
                 return
             self._load_persisted_refresh_token()
+            if self.cfg.refresh_token and self._token_age_days() >= self.REFRESH_AFTER_DAYS:
+                log.info("access token is %.1f days old; refreshing before account auth", self._token_age_days())
+                self._try_refresh_token()
             try:
                 self._call(self._account_auth_msg())        # try the current token — no needless rotation
                 return
             except Exception as e:
-                token_rejected = "not authorized" in str(e).lower()
+                token_rejected = self._is_token_rejection(e)
                 if not (token_rejected and self.cfg.refresh_token):
                     # transient/other error (e.g. CANT_ROUTE_REQUEST on a just-woken server): retry with
                     # the SAME token — still no refresh.
@@ -255,6 +260,34 @@ class CTraderClient:
                 if not self._try_refresh_token():
                     raise
                 self._retry_call(self._account_auth_msg, "account auth")
+
+    REFRESH_AFTER_DAYS = 3.0     # tokens last ~30 days; refreshing every few days keeps rotation (and the
+                                 # read-only second bot's brief re-read) rare while staying far from expiry
+
+    @staticmethod
+    def _is_token_rejection(e: Exception) -> bool:
+        """cTrader rejects a bad token in two ways: 'Trading account is not authorized' for a revoked or
+        stale one, and CH_ACCESS_TOKEN_INVALID 'Access token expired' for an expired one."""
+        msg = str(e).lower()
+        return any(k in msg for k in ("not authorized", "access_token_invalid", "access token expired",
+                                      "token expired", "invalid access token"))
+
+    def _token_age_days(self) -> float:
+        """Age of the persisted access token, from its file. Unknown (no file) counts as fresh."""
+        import os
+        path = (self.cfg.token_store or "") + ".access"
+        if not self.cfg.token_store or not os.path.exists(path):
+            return 0.0
+        return (time.time() - os.path.getmtime(path)) / 86400.0
+
+    def _refresh_if_old(self) -> None:
+        """Hourly: refresh + re-auth once the token file is older than REFRESH_AFTER_DAYS."""
+        try:
+            self._load_persisted_refresh_token()
+            if self.cfg.refresh_token and self._token_age_days() >= self.REFRESH_AFTER_DAYS:
+                self._refresh_and_reauth()
+        except Exception as e:  # never raise into the reactor loop
+            log.warning("scheduled token check failed (will retry next hour): %s", e)
 
     def _retry_call(self, make_msg, what: str, attempts: int = 4, delay: float = 3.0):
         """Send a request, retrying a few times on a transient server error before giving up.
