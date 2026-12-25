@@ -33,13 +33,15 @@ ASSET = {"BTCUSD": "crypto"}
 BAR = pd.Timedelta(hours=4)
 
 
-def replay(df: pd.DataFrame, sym: str) -> pd.DataFrame:
+def replay(df: pd.DataFrame, sym: str, start: pd.Timestamp | None = None) -> pd.DataFrame:
     _, cost, _ = load_config(asset_class=ASSET.get(sym, "fx"))
     risk = RiskConfig(risk_per_trade_pct=0.5, daily_loss_limit_pct=100.0,
                       max_drawdown_halt_pct=100.0, max_leverage=500.0)
     strat = make_strategy("ema_trend", fast=30, slow=150, atr_mult=2.0)
     inst = Instrument(sym, ASSET.get(sym, "fx"), min_qty=1e-6, qty_step=1e-6)
-    return run_backtest(df, strat, inst, cost, risk, 100_000.0, reentry_cooldown_bars=1).trades
+    # Like the bot: no trading before it was switched on, then take whatever the signal says.
+    first = 0 if start is None else int(df.index.searchsorted(start))
+    return run_backtest(df, strat, inst, cost, risk, 100_000.0, trade_from=first, reentry_cooldown_bars=1).trades
 
 
 def live_positions(client, account_id: int, since_ms: int) -> dict[str, list[dict]]:
@@ -75,7 +77,7 @@ def show(t):
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--since", default="2026-11-06", help="start of the live period (UTC date)")
+    ap.add_argument("--since", default="2026-11-09", help="first trading bar the live bot saw (UTC date)")
     a = ap.parse_args()
     since = pd.Timestamp(a.since, tz="UTC")
 
@@ -92,10 +94,15 @@ def main() -> None:
     matched = mismatched = 0
     for sym in SYMBOLS:
         df = fetch_h4(client, sym, since.year)            # whole year: enough bars to warm up the 150 EMA
-        bt = replay(df[["open", "high", "low", "close"]], sym)
+        bt = replay(df[["open", "high", "low", "close"]], sym, since)
         bt = bt[bt["exit_time"] >= since]
         lv = sorted((p for p in live.get(sym, []) if (p["close"] or pd.Timestamp.max.tz_localize("UTC")) >= since),
                     key=lambda p: p["open"] or since)
+        tests = [p for p in lv if p["open"] is not None and p["close"] is not None
+                 and p["close"] - p["open"] < pd.Timedelta(minutes=15)]
+        lv = [p for p in lv if p not in tests]      # opened and closed within minutes: manual test orders
+        if tests:
+            print(f"\n{sym}: left out {len(tests)} test orders (opened and closed within 15 minutes)")
         print(f"\n{sym}\n  {'':10}{'dir':>5}{'opened':>13}{'entry':>12}{'closed':>13}{'exit':>12}  note")
         used = set()
         for _, t in bt.iterrows():
