@@ -7,6 +7,10 @@ prices a few basis points apart. Gaps are expected around the outages (29 Nov - 
 
     cd ~/edgelab && source .venv/bin/activate && set -a; source .env; set +a
     nice -n 19 python examples/replay_check.py
+
+The $5k Pepperstone bot (EUR+BTC, 0.75% risk, live from 25 Nov), with its own .env:
+    cd ~/edgelab && source .venv/bin/activate && set -a; source ~/edgelab-eurbtc/.env; set +a
+    nice -n 19 python examples/replay_check.py --symbols EURUSD BTCUSD --risk-pct 0.75 --since 2026-11-25
 """
 from __future__ import annotations
 
@@ -33,9 +37,9 @@ ASSET = {"BTCUSD": "crypto"}
 BAR = pd.Timedelta(hours=4)
 
 
-def replay(df: pd.DataFrame, sym: str, start: pd.Timestamp | None = None) -> pd.DataFrame:
+def replay(df: pd.DataFrame, sym: str, start: pd.Timestamp | None = None, risk_pct: float = 0.5) -> pd.DataFrame:
     _, cost, _ = load_config(asset_class=ASSET.get(sym, "fx"))
-    risk = RiskConfig(risk_per_trade_pct=0.5, daily_loss_limit_pct=100.0,
+    risk = RiskConfig(risk_per_trade_pct=risk_pct, daily_loss_limit_pct=100.0,
                       max_drawdown_halt_pct=100.0, max_leverage=500.0)
     strat = make_strategy("ema_trend", fast=30, slow=150, atr_mult=2.0)
     inst = Instrument(sym, ASSET.get(sym, "fx"), min_qty=1e-6, qty_step=1e-6)
@@ -78,12 +82,14 @@ def show(t):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--since", default="2026-11-09", help="first trading bar the live bot saw (UTC date)")
+    ap.add_argument("--symbols", nargs="+", default=SYMBOLS)
+    ap.add_argument("--risk-pct", type=float, default=0.5)
     a = ap.parse_args()
     since = pd.Timestamp(a.since, tz="UTC")
 
     from edgelab.brokers.ctrader import CTraderClient, CTraderConfig
     cfg = CTraderConfig(os.environ["CTRADER_CLIENT_ID"], os.environ["CTRADER_CLIENT_SECRET"],
-                        os.environ["CTRADER_ACCESS_TOKEN"], int(os.environ["CTRADER_ACCOUNT_ID"]), host_type="demo",
+                        os.environ.get("CTRADER_ACCESS_TOKEN", ""), int(os.environ["CTRADER_ACCOUNT_ID"]), host_type="demo",
                         refresh_token=os.environ.get("CTRADER_REFRESH_TOKEN", ""),
                         token_store=os.environ.get("CTRADER_TOKEN_STORE", ".ctrader_refresh_token"),
                         read_only=True)   # never refresh: that would knock the running bot offline
@@ -92,9 +98,9 @@ def main() -> None:
     live = live_positions(client, cfg.account_id, int(since.timestamp() * 1000) - 30 * 86400 * 1000)
 
     matched = mismatched = 0
-    for sym in SYMBOLS:
+    for sym in a.symbols:
         df = fetch_h4(client, sym, since.year)            # whole year: enough bars to warm up the 150 EMA
-        bt = replay(df[["open", "high", "low", "close"]], sym, since)
+        bt = replay(df[["open", "high", "low", "close"]], sym, since, a.risk_pct)
         bt = bt[bt["exit_time"] >= since]
         lv = sorted((p for p in live.get(sym, []) if (p["close"] or pd.Timestamp.max.tz_localize("UTC")) >= since),
                     key=lambda p: p["open"] or since)
